@@ -10,6 +10,7 @@ text cannot fit, the round fails with ``TEXT_OVERFLOW`` instead of truncating.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from .layout_errors import LayoutContractError, TextOverflowError
@@ -21,8 +22,19 @@ from .layout_fonts import (
     measure_text_block,
 )
 from .layout_spec import validate_poster_spec
+from .layout_signals import (
+    CreativeSignals,
+    alignment,
+    build_prompt,
+    extract_signals,
+    focus_point_norm,
+    preferred_template,
+    typography_weights,
+)
 from .layout_templates import (
     LayoutTemplate,
+    SlotBox,
+    TextSlot,
     background_color,
     build_hero_element,
     describe_templates,
@@ -35,6 +47,7 @@ from .layout_templates import (
 )
 from .registration import AgentRegistration
 from .types import (
+    CANVAS_HEIGHT,
     Agent,
     AgentContext,
     AgentInput,
@@ -125,46 +138,16 @@ def _select_template(
         raise LayoutContractError(str(error)) from error
 
 
-def _has_cjk(text: str) -> bool:
-    return any("\u4e00" <= char <= "\u9fff" for char in text)
+def _visual_prompt(
+    brief: Mapping[str, Any],
+    request: OriginalRequest,
+    signals: CreativeSignals | None = None,
+) -> tuple[str, str]:
+    """One prompt built from every A1 visual field, not just the main subject."""
 
-
-def _visual_prompt(brief: Mapping[str, Any], request: OriginalRequest) -> tuple[str, str]:
-    requirements = brief.get("visual_requirements")
-    direction = brief.get("visual_direction")
-    subject = None
-    style = None
-    avoid: list[str] = []
-    if isinstance(requirements, Mapping):
-        subject = _as_text(requirements.get("main_subject"))
-        raw_avoid = requirements.get("avoid")
-        if isinstance(raw_avoid, list):
-            avoid.extend(str(item) for item in raw_avoid if _as_text(item))
-    if isinstance(direction, Mapping):
-        subject = subject or _as_text(direction.get("main_subject"))
-        style = _as_text(direction.get("style"))
-        raw_avoid = direction.get("avoid")
-        if isinstance(raw_avoid, list):
-            avoid.extend(str(item) for item in raw_avoid if _as_text(item))
-    if subject is None:
-        intent = brief.get("intent")
-        if isinstance(intent, Mapping):
-            subject = _as_text(intent.get("core_message"))
-            style = style or _as_text(intent.get("visual_style"))
-    if subject is None:
-        subject = "、".join(keyword.text for keyword in request.keywords)
-    if _has_cjk(subject):
-        parts = [subject.rstrip("。.") + "。"]
-        if style:
-            parts.append(f"风格：{style}。")
-        parts.append("为标题留出干净留白，不要生成任何文字、logo 或水印。")
-        prompt = "".join(parts)
-    else:
-        parts = [subject.rstrip(".") + "."]
-        if style:
-            parts.append(f"Style: {style.rstrip('.')}.")
-        parts.append("Leave clean space for typography; no text, logos or watermark.")
-        prompt = " ".join(parts)
+    active = signals or extract_signals(brief, request=request)
+    prompt = build_prompt(active)
+    avoid = active.avoid
     negative = "，".join(dict.fromkeys(avoid)) if avoid else _NEGATIVE_PROMPT_DEFAULT
     return prompt, negative
 
@@ -267,6 +250,8 @@ def _binding_evidence(
     subtitle: str | None,
     brief_binding: Mapping[str, Any] | None,
     template_id: str,
+    interpretation: str | None = None,
+    connection: str | None = None,
 ) -> str:
     parts: list[str] = []
     if brief_binding:
@@ -278,6 +263,10 @@ def _binding_evidence(
             parts.extend(str(item) for item in evidence if _as_text(item))
         elif _as_text(evidence):
             parts.append(str(evidence))
+    elif interpretation:
+        parts.append(interpretation)
+    if not brief_binding and connection:
+        parts.append(connection)
     if keyword_text and keyword_text in title:
         parts.append("关键词出现在标题文案中，并通过标题层级强调")
     if keyword_text and subtitle and keyword_text in subtitle:
@@ -319,6 +308,7 @@ def plan_poster_spec(
     brief_version = _brief_version(brief)
     palette = resolve_palette(brief)
     brief_bindings = _brief_bindings(brief)
+    signals = extract_signals(brief, request=request)
 
     previous = previous_spec if isinstance(previous_spec, Mapping) else None
     action = revision_action
@@ -349,6 +339,8 @@ def plan_poster_spec(
         return patched
 
     template, pinned = _select_template(brief, request, template_id)
+    if not pinned and previous is None:
+        template = get_template(preferred_template(signals, template.template_id))
     if previous is not None and action == RevisionAction.revise_layout:
         order = list(template_ids())
         previous_template = previous.get("template_id")
@@ -366,11 +358,23 @@ def plan_poster_spec(
         if slot.color_role not in color_by_role:
             color_by_role[slot.color_role] = slot_text_color(slot, background, palette)
 
-    elements: list[dict[str, Any]] = [build_hero_element(template)]
+    title_weight, body_weight = typography_weights(signals)
+    desired_align = alignment(signals)
+    hero = build_hero_element(template)
+    focal_point = focus_point_norm(signals)
+    if focal_point is not None:
+        hero["focus_point_norm"] = list(focal_point)
+    elements: list[dict[str, Any]] = [hero]
     for slot in template.text_slots:
         copy = title if slot.copy_ref == "title" else subtitle
         if not copy:
             continue
+        slot = replace(
+            slot,
+            font_weight=title_weight if slot.copy_ref == "title" else body_weight,
+        )
+        if desired_align is not None:
+            slot = replace(slot, align=desired_align)
         elements.append(
             fit_text_slot(
                 slot,
@@ -380,9 +384,50 @@ def plan_poster_spec(
                 registry=active_registry,
             )
         )
+    if signals.cta:
+        # Approved CTA is published copy: never drop it silently. The fixed
+        # templates only host it when there is real measured space.
+        bottom_limit = CANVAS_HEIGHT - 36
+        text_elements = [item for item in elements if item["type"] == "text"]
+        bottom = max(
+            item["box"]["y"] + item["box"]["height"] for item in text_elements
+        )
+        cta_y = bottom + 20
+        if bottom_limit - cta_y < 40:
+            raise TextOverflowError(
+                "approved call to action has no safe space in "
+                f"{template.template_id}; revise copy or layout"
+            )
+        reference = next(slot for slot in template.text_slots if slot.copy_ref == "subtitle")
+        cta_slot = TextSlot(
+            element_id="cta",
+            copy_ref="cta",
+            box=SlotBox(
+                x=reference.box.x,
+                y=cta_y,
+                width=reference.box.width,
+                height=bottom_limit - cta_y,
+            ),
+            max_font_size_px=26,
+            min_font_size_px=20,
+            max_lines=2,
+            align=desired_align or reference.align,
+            z=4,
+            color_role=reference.color_role,
+            font_weight=body_weight,
+        )
+        elements.append(
+            fit_text_slot(
+                cta_slot,
+                signals.cta,
+                color=color_by_role[cta_slot.color_role],
+                font_family_key=family_key,
+                registry=active_registry,
+            )
+        )
     elements.sort(key=lambda item: int(item["z"]))
 
-    prompt, negative = _visual_prompt(brief, request)
+    prompt, negative = _visual_prompt(brief, request, signals)
     present_ids = {str(element["id"]) for element in elements}
     overlap_pairs = [
         list(pair)
@@ -397,6 +442,8 @@ def plan_poster_spec(
             element_ids.append("title")
         if keyword.text and subtitle and keyword.text in subtitle:
             element_ids.append("subtitle")
+        if keyword.text and signals.cta and keyword.text in signals.cta:
+            element_ids.append("cta")
         bindings.append(
             {
                 "keyword_id": keyword.keyword_id,
@@ -408,6 +455,8 @@ def plan_poster_spec(
                     subtitle=subtitle,
                     brief_binding=brief_bindings.get(keyword.keyword_id),
                     template_id=template.template_id,
+                    interpretation=signals.interpretation,
+                    connection=signals.connection_to_keywords,
                 ),
             }
         )

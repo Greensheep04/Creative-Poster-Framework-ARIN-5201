@@ -24,11 +24,30 @@ workflow = PosterWorkflow(AgentSet(registrations), root="runs", tool_registry=to
 
 1. **读文案，不改文案。** `copy.title`（或 `copy.headline`）必需，`copy.subtitle` 为空时视为没有副标题；`elements[].text` 必须与 brief 文案逐字一致。
 2. **校验原始关键词。** brief 若带 `keywords` / `keyword_texts`，其文本必须与 `original_request.keywords` 相同（顺序可不同，ID 始终来自原始请求）。
-3. **选模板。** 默认 `framed_hero_v1`；可用 brief 的 `template_id`、请求约束 `template_id` 或 `LayoutPlannerAgent(template_id=...)` 固定。模板只提供受控槽位，不提供任意几何。
-4. **翻译配色。** 从 brief 的 `palette.colors` / `palette_direction` 等字段提取 `#RRGGBB`，生成 `design_tokens.palette`；浅色模板取最亮的候选，深色模板取最暗的候选，文字颜色优先使用调色板中对比度 ≥ 4.5 的颜色，否则回退黑白。
+3. **选模板。** 默认 `framed_hero_v1`；可用 brief 的 `template_id`、请求约束 `template_id` 或 `LayoutPlannerAgent(template_id=...)` 固定。未固定时按 A1 的 `layout.composition` / `reading_order` / `typography`、`visual_relationship`、`mood`、`focal_point` 打分（`preferred_template()`）；没有任何信号就保持默认。模板只提供受控槽位，不提供任意几何。
+4. **翻译配色。** 从 `palette.colors`、`intent.palette.colors` 或嵌入的 A1 原始文档中提取 `#RRGGBB`，生成 `design_tokens.palette`；浅色模板取最亮的候选，深色模板取最暗的候选，文字颜色优先使用调色板中对比度 ≥ 4.5 的颜色，否则回退黑白。
 5. **真实测量。** 每个文字槽位从模板最大字号向下试到最小字号，用 Pillow 实际渲染 ink bounds，同时检查宽、高和行数预算。放不下就抛 `TextOverflowError`，绝不截断、绝不悄悄缩到最小字号以下。
 6. **绑定关键词。** 每个原始关键词至少绑定 `hero`；关键词文本出现在标题/副标题时追加对应元素，并写入 `layout_evidence`（优先使用 brief 的 `keyword_bindings` 解释）。
 7. **自检后发布。** 依次执行 `validate_poster_spec()`、`check_layout_geometry()`、`check_planned_keyword_coverage()`；任一阻塞项都会让本阶段失败并返回明确错误码，而不是产出一个“看起来能通过”的规格。
+
+### 使用 A1 的全部信息
+
+A1 的完整文档（`reference_notes[0].original_a1`；缺失时退回适配后的 brief 字段）会被 `layout_signals.extract_signals()` 统一提取，并按字段能力进入版式：
+
+| A1 字段 | A2 的用法 |
+|---|---|
+| `copy.headline` / `subtitle` / `call_to_action` | 文案槽位；CTA 在集成适配器中补槽，默认模板在测量到安全空间时就地补槽，没有空间则报错，不静默丢弃 |
+| `visual_direction.main_subject` | 生成 prompt 的主体 |
+| `visual_direction.setting` / `visual_relationship` / `supporting_elements` | prompt 的优先级片段；超预算时按 supporting → mood → setting → relationship → style 顺序降级，主体永不丢弃 |
+| `visual_direction.style` / `mood` | prompt；`mood` 同时参与模板打分 |
+| `layout.composition` / `reading_order` / `typography` | 模板打分、文字对齐、字重（bold/light 映射到最近可用字重） |
+| `layout.focal_point` | `focus_point_norm`；仅当 A1 明确给出时才覆盖模板默认，不臆造中心点 |
+| `palette.colors` / `palette.rationale` | 支持 `#RRGGBB` 与常见颜色名（`forest green`、`cream` 等）；无法识别的名字回退默认调色板，rationale 记入决策证据 |
+| `concept.central_idea` / `core_message` / `connection_to_keywords` | 主体回退、关键词解释与 `layout_evidence` |
+| `interpretation` / `audience` / `objective` / `concept.title` | 不直接决定几何；`interpretation` 同时作为关键词证据的兜底，其余完整写入 `layout-decision.json` 的 `creative_signals`，供 A4 和人工复核 |
+| `avoid` | `negative_prompt` |
+
+`QualityPlanningPolicy` 与 `CompositionPlanningPolicy` 的 evidence 都包含 `creative_signals`（带 `pixel_observation: "none"`），明确这些是 A1 的意图，而不是已观测的像素事实。
 
 ### 工具
 

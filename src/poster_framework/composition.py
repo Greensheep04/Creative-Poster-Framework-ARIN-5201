@@ -13,6 +13,7 @@ from .layout_errors import LayoutContractError, TextOverflowError
 from .layout_fonts import pick_text_color
 from .layout_checks import check_layout_geometry
 from .layout_spec import validate_poster_spec
+from .layout_signals import extract_signals, focus_point_norm, typography_weights
 from .types import CANVAS_HEIGHT, CANVAS_WIDTH
 
 
@@ -53,6 +54,9 @@ def composition_intent(raw):
     if _narrative_contrast(raw):
         return "image_first", "center", "A1 requests a before/after narrative in one artwork"
     text = " ".join(str(layout.get(k, "")) for k in ("composition", "reading_order", "typography")).lower()
+    relationship = str(extract_signals(raw).visual_relationship or "").lower()
+    if relationship:
+        text = f"{text} {relationship}".strip()
     if re.search(r"typography[-_ ]led|type[- ]led|文字主导|大字主导|标题主导", text):
         return "typography_led", "center", "A1 makes typography the primary visual"
     if re.search(r"asymmetr|side.by.side|left.right split|horizontal split|左右分|非对称|image[_ ](?:left|right)", text):
@@ -82,19 +86,41 @@ def compile_composition_prompt(raw, relation, side, *, count_tokens=None):
     if relation == "image_first" and re.search(r"upward|ascending|bottom.up|由下向上|上升", str(raw.get("layout", {})), re.I):
         constraints += " Upward visual movement."
     style = str(direction.get("style", "")).strip()
-    fragments = [subject.rstrip("."), constraints, style, "No text or watermark."]
+    signals = extract_signals(raw)
+    entries = [("subject", subject.rstrip(".")), ("layout", constraints)]
+    # A1 relationship, setting and mood are visual requirements too. They are
+    # appended in priority order so the SDXL token budget can defer them before
+    # it ever touches the required subject.
+    if signals.visual_relationship and relation != "side_by_side":
+        entries.append(("relationship", signals.visual_relationship.strip()))
+    if signals.setting:
+        entries.append(("setting", signals.setting.strip()))
+    if signals.mood:
+        entries.append(("mood", signals.mood.strip()))
+    entries.append(("style", style))
+    entries.append(("", "No text or watermark."))
     deferred = []
+
     def prompt():
-        return ". ".join(s.strip(". ") for s in fragments if s) + "."
-    if count_tokens and max(count_tokens(prompt())) > 77:
-        fragments[2] = ""
-        deferred.append("style_deferred_for_required_subject_and_composition")
-    if count_tokens and max(count_tokens(prompt())) > 77:
-        fragments[1] = ""
-        deferred.append("layout_preference_deferred_for_required_subject")
+        return ". ".join(text.strip(". ") for _tag, text in entries if text) + "."
+
+    for tag in ("mood", "setting", "relationship", "style", "layout"):
+        if not count_tokens or max(count_tokens(prompt())) <= 77:
+            break
+        entries = [item for item in entries if item[0] != tag]
+        deferred.append(
+            "style_deferred_for_required_subject_and_composition"
+            if tag == "style"
+            else (
+                "layout_preference_deferred_for_required_subject"
+                if tag == "layout"
+                else f"{tag}_deferred_for_required_subject"
+            )
+        )
     if count_tokens and max(count_tokens(prompt())) > 77:
         raise VisualPromptOverflowError("Essential visual subject exceeds SDXL token budget; simplify main_subject, preserve poster copy")
-    return prompt(), constraints if fragments[1] else "", deferred
+    kept_layout = any(tag == "layout" for tag, _text in entries)
+    return prompt(), constraints if kept_layout else "", deferred
 
 
 def composition_negative(raw, positive):
@@ -223,13 +249,14 @@ class CompositionPlanningPolicy(QualityPlanningPolicy):
         )
         return spec, evidence
 
-    def _text(self, identifier, value, box, *, registry, family, title=False, large=False):
+    def _text(self, identifier, value, box, *, registry, family, title=False, large=False, weight=None):
         sizes = (112, 100, 88, 80) if large else ((64, 60, 56, 52) if title else (30, 28, 26, 24))
+        font_weight = weight or (700 if title else 400)
         fitted = None
         for candidate in sizes:
             try:
                 measured = fit_copy(
-                    value, family=family, weight=700 if title else 400, registry=registry,
+                    value, family=family, weight=font_weight, registry=registry,
                     sizes=(candidate,), width=box["width"], max_lines=4 if large else (3 if title else 6),
                     leading=1.12 if title else 1.32, max_height=box["height"],
                 )
@@ -246,13 +273,17 @@ class CompositionPlanningPolicy(QualityPlanningPolicy):
         size, leading, height, lines = fitted
         return {"id": identifier, "type": "text", "z": 2 if title else 3,
                 "box": {**box, "height": height}, "copy_ref": identifier, "text": value,
-                "font_family_key": family, "font_weight": 700 if title else 400,
+                "font_family_key": family, "font_weight": font_weight,
                 "font_size_px": size, "line_height_px": leading,
                 "max_lines": len(lines), "align": "left", "color": "#000000"}
 
     def _semantic(self, raw, request, registry, family, relation, side, variant):
         spec = common_spec(raw, request, family)
         spec.update(schema_version="0.2.0", template_id="semantic_layout_v1")
+        signals = extract_signals(raw)
+        title_weight, body_weight = typography_weights(signals)
+        title_weight = registry.resolve(family, title_weight, allow_nearest=True).weight
+        body_weight = registry.resolve(family, body_weight, allow_nearest=True).weight
         color = pick_text_color(spec["background"]["color"], spec["design_tokens"]["palette"])
         if relation == "side_by_side":
             width = (244, 280)[variant]
@@ -276,7 +307,8 @@ class CompositionPlanningPolicy(QualityPlanningPolicy):
                 raise TextOverflowError("Approved copy has no remaining safe space")
             item = self._text(identifier, value, {"x": text_x, "y": y, "width": width, "height": remaining},
                               registry=registry, family=family, title=identifier == "title",
-                              large=relation == "typography_led" and identifier == "title")
+                              large=relation == "typography_led" and identifier == "title",
+                              weight=title_weight if identifier == "title" else body_weight)
             item["color"] = color
             texts.append(item)
             y += item["box"]["height"] + (32 if identifier == "title" else 24)
@@ -286,7 +318,10 @@ class CompositionPlanningPolicy(QualityPlanningPolicy):
                 raise TextOverflowError("Typography-led composition cannot retain a meaningful visual")
             hero_box = {"x": 120 if variant == 0 else 48, "y": hero_y, "width": 552, "height": 1244 - hero_y}
         hero = copy.deepcopy(spec["elements"][0])
-        hero.update(box=hero_box, fit="contain", focus_point_norm=[.5, .5])
+        focal_point = focus_point_norm(signals)
+        hero.update(box=hero_box, fit="contain")
+        if focal_point is not None:
+            hero["focus_point_norm"] = list(focal_point)
         spec["elements"] = [hero] + texts
         spec["asset_plan"][0]["target_size"] = {k: hero_box[k] for k in ("width", "height")}
         spec["allowed_overlaps"] = []
@@ -295,6 +330,8 @@ class CompositionPlanningPolicy(QualityPlanningPolicy):
         if not checks["ok"]:
             raise LayoutContractError(str(checks["issues"]))
         return spec, {"relation": relation, "approved_fit": hero["fit"], "crop_requires_review": False, "unsupported_preferences": [],
+                      "font_weights": {"title": title_weight, "subtitle": body_weight},
+                      "creative_signals": signals.decision_record(),
                       "basis": "A1 relationship and measured approved copy; no inferred image observations"}
 
 
@@ -328,3 +365,4 @@ def repair_composition(previous, issues, registry):
                   "repair": "Targeted text repair; unchanged source generation plan",
                   "actual_subject_positions": "unknown", "actual_contrast": "unknown",
                   "unresolved_codes": [i.get("code") for i in issues if i.get("element_id") not in targets]}
+

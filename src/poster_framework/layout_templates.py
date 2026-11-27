@@ -22,6 +22,7 @@ from .layout_fonts import (
     pick_text_color,
     relative_luminance,
 )
+from .layout_signals import palette_colors
 
 DEFAULT_PALETTE = ("#F6FAFB", "#123C55", "#3D7893")
 LIGHT_BACKGROUND = "#F6FAFB"
@@ -271,11 +272,18 @@ def _collect_hex(node: object, found: list[str]) -> None:
 
 
 def resolve_palette(brief: Mapping[str, Any] | None) -> list[str]:
-    """Concrete colors from the brief's palette direction, or the default set."""
+    """Concrete colors from the brief's palette direction, or the default set.
+
+    A1 publishes the palette as ``palette.colors``; the shared brief may keep it
+    under ``palette``, ``intent.palette`` or only in the embedded raw A1
+    document, so all three locations are read before the generic scan.
+    """
 
     found: list[str] = []
     if brief:
-        _collect_hex(brief, found)
+        found.extend(palette_colors(brief))
+        if not found:
+            _collect_hex(brief, found)
     palette: list[str] = []
     for color in found:
         normalized = color.upper()
