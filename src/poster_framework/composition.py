@@ -126,24 +126,32 @@ def compile_composition_prompt(raw, relation, side, *, count_tokens=None):
 def composition_negative(raw, positive):
     """Do not put a required entity into a qualified negative phrase.
 
-    CLIP negative conditioning does not reliably scope 'faint' / 'close-up'.
-    Qualified appearance/view preferences are deferred with a receipt; an
-    unqualified prohibition of a required subject is an explicit conflict.
+    CLIP negative conditioning does not reliably scope qualifiers such as
+    ``close-up`` or ``overcrowding with``.  An avoid item that merely mentions a
+    required subject alongside other content words is a qualified preference and
+    is deferred with a receipt.  Only an item whose content words are entirely
+    part of the required subject (``robot``, ``no robot``, ``without the robot``)
+    is treated as an absolute prohibition and stops the run.
     """
     def words(value):
-        stop = {"a", "an", "the", "of", "in", "on", "with", "and", "or", "no", "not", "visible", "clear", "subject", "background"}
+        stop = {
+            "a", "an", "the", "of", "in", "on", "with", "and", "or", "no", "not",
+            "without", "avoid", "never", "exclude", "omit", "visible", "clear",
+            "subject", "background",
+        }
         return {w.rstrip("s") for w in re.findall(r"[a-z]+", value.lower()) if w not in stop and len(w) > 2}
     direction = raw.get("visual_direction", raw.get("visual_requirements", {}))
     required = words(str(direction.get("main_subject", "")))
     avoid = direction.get("avoid", raw.get("avoid", []))
     negatives, deferred = ["text", "logo", "watermark", "extra letters"], []
     for item in avoid:
-        if words(item) & required:
-            if re.search(r"faint|implied|close.up|macro|giant|oversized|overgrown|multiple|instead of|overly|cartoon|exaggerat|beyond|except|other than", item, re.I):
-                deferred.append({"source": item, "reason": "Qualified preference would negate a required positive entity"})
-                continue
+        item_words = words(item)
+        if not item_words & required:
+            negatives.append(item)
+        elif item_words <= required:
             raise LayoutContractError("Required visual subject conflicts with an absolute avoid item: " + item)
-        negatives.append(item)
+        else:
+            deferred.append({"source": item, "reason": "Qualified preference would negate a required positive entity"})
     return ", ".join(dict.fromkeys(negatives)), deferred
 
 
